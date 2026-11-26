@@ -338,7 +338,7 @@ static void processLine(const char* line)
 
   if (strcmp(topic, "cmd_vel") == 0)
   {
-    StaticJsonDocument<256> doc;
+    StaticJsonDocument<512> doc;
     DeserializationError err = deserializeJson(doc, jsonStr);
     if (err)
     {

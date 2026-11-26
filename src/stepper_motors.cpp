@@ -11,6 +11,9 @@ static constexpr auto PIN_M1_DIR = 2;
 
 static uint32_t lastSteppersTime_ms = 0;
 static constexpr uint32_t STEPPERS_TIMEOUT_MS = 500;
+uint32_t MOTOR_ZERO_SHUTDOWN_DELAY = 1000;
+static uint32_t zeroSpeedSince_ms = 0;
+static bool zeroSpeedPending = false;
 
 static constexpr auto RIGHT_MOTOR_SIGN = 1;
 static constexpr auto LEFT_MOTOR_SIGN = -1;
@@ -74,6 +77,7 @@ void steppersDisable()
 
     digitalWrite(PIN_M0_ENABLE, 1);
     digitalWrite(PIN_M1_ENABLE, 1);
+    zeroSpeedPending = false;
 }
 
 bool steppersAreEnabled()
@@ -108,47 +112,95 @@ void steppersSetSpeedSteps(float leftSteps_ps, float rightSteps_ps)
     TC2->TC_CHANNEL[0].TC_CCR = 0;
     TC2->TC_CHANNEL[1].TC_CCR = 0;
 
-    // turn off motors if speed close to zero
-    if (abs(leftSteps_ps) < MIN_STEPS_PS || abs(rightSteps_ps) < MIN_STEPS_PS)
+    const bool leftMoving = abs(leftSteps_ps) >= MIN_STEPS_PS;
+    const bool rightMoving = abs(rightSteps_ps) >= MIN_STEPS_PS;
+    const bool shouldMove = leftMoving || rightMoving;
+
+    // Stop stepping on a zero command while keeping the motors energized.
+    if (!shouldMove)
     {
-        steppersDisable();
-        return;
+        //Serial.println("received zero speed command");
+
+        // do nothing if already standing still
+        if(!steppersAreEnabled()) {
+            //Serial.println("return");
+            return;
+        }
     }
 
     lastSteppersTime_ms = millis();
+
+    if (!shouldMove && !zeroSpeedPending)
+    {
+        zeroSpeedSince_ms = millis();
+        zeroSpeedPending = true;
+    } else if(shouldMove) 
+    {
+        zeroSpeedPending = false;
+    }
 
     auto calcRC = [](float steps_ps) -> int
     {
         return DUE_CLOCK_FREQ / 2 / steps_ps;
     };
 
-    const int leftRC = calcRC(leftSteps_ps);
-    const int rightRC = calcRC(rightSteps_ps);
+    
+    const int leftRC = leftMoving ? calcRC(leftSteps_ps) : 0x8FFFFFFF;
+    const int rightRC = rightMoving ? calcRC(rightSteps_ps) : 0x8FFFFFFF;
 
-    TC2->TC_CHANNEL[0].TC_RC = abs(leftRC);     //<*********************  Frequency = (Mck/2)/TC_RC
-    TC2->TC_CHANNEL[0].TC_RA = abs(leftRC / 2); //<********************   Duty cycle = (TC_RA/TC_RC) * 100  %
-    TC2->TC_CHANNEL[0].TC_CV = 0;
+    // if (leftMoving)
+    {
+        TC2->TC_CHANNEL[0].TC_RC = abs(leftRC);     //<*********************  Frequency = (Mck/2)/TC_RC
+        TC2->TC_CHANNEL[0].TC_RA = abs(leftRC / 2); //<********************   Duty cycle = (TC_RA/TC_RC) * 100  %
+        TC2->TC_CHANNEL[0].TC_CV = 0;
+    }
 
-    TC2->TC_CHANNEL[1].TC_RC = abs(rightRC);     //<*********************  Frequency = (Mck/2)/TC_RC
-    TC2->TC_CHANNEL[1].TC_RA = abs(rightRC / 2); //<********************   Duty cycle = (TC_RA/TC_RC) * 100  %
-    TC2->TC_CHANNEL[1].TC_CV = 0;
+    // if (rightMoving)
+    {
+        TC2->TC_CHANNEL[1].TC_RC = abs(rightRC);     //<*********************  Frequency = (Mck/2)/TC_RC
+        TC2->TC_CHANNEL[1].TC_RA = abs(rightRC / 2); //<********************   Duty cycle = (TC_RA/TC_RC) * 100  %
+        TC2->TC_CHANNEL[1].TC_CV = 0;
+    }
 
-    digitalWrite(PIN_M0_DIR, leftRC > 0);
-    digitalWrite(PIN_M1_DIR, rightRC > 0);
+    if (leftMoving)
+    {
+        digitalWrite(PIN_M0_DIR, leftRC > 0);
+    }
+    if (rightMoving)
+    {
+        digitalWrite(PIN_M1_DIR, rightRC > 0);
+    }
     steppersEnable();
 
     // enable timers
-    TC2->TC_CHANNEL[0].TC_CCR = TC_CCR_SWTRG | TC_CCR_CLKEN;
-    TC2->TC_CHANNEL[1].TC_CCR = TC_CCR_SWTRG | TC_CCR_CLKEN;
+    //if (leftMoving)
+    {
+        //Serial.println("enabling left motor timer");
+        TC2->TC_CHANNEL[0].TC_CCR = TC_CCR_SWTRG | TC_CCR_CLKEN;
+    }
+    //if (rightMoving)
+    {
+        //Serial.println("enabling right motor timer");
+        TC2->TC_CHANNEL[1].TC_CCR = TC_CCR_SWTRG | TC_CCR_CLKEN;
+    }
+
+    if(!shouldMove)
+    {
+        //Serial.println("not enabling any motors");
+    }
 }
 
 void stepperCheckTimeout()
 {
     if (steppersAreEnabled())
     {
-        const auto millisElapsed = millis() - lastSteppersTime_ms;
+        const auto millisElapsed = millis() -
+            (zeroSpeedPending ? zeroSpeedSince_ms : lastSteppersTime_ms);
+        const auto timeout = zeroSpeedPending
+            ? MOTOR_ZERO_SHUTDOWN_DELAY
+            : STEPPERS_TIMEOUT_MS;
 
-        if (millisElapsed >= STEPPERS_TIMEOUT_MS)
+        if (millisElapsed >= timeout)
         {
             steppersDisable();
         }

@@ -1,6 +1,10 @@
 #pragma once
 
+#include <stdint.h>
+
 // #include <utility>
+
+extern uint32_t MOTOR_ZERO_SHUTDOWN_DELAY; // milliseconds
 
 void steppersInit();
 void steppersEnable();

@@ -92,7 +92,7 @@ float distToSteps(float dist_m)
 
 double stepsToDist(int64_t steps)
 {
-    return steps / (GEAR_RATIO * STEPS_PER_ROUND) * WHEEL_DIAM * PI;
+    return (double)steps / (GEAR_RATIO * STEPS_PER_ROUND) * WHEEL_DIAM * PI;
 };
 
 void steppersSetSpeed(float left_mps, float right_mps)
@@ -119,11 +119,12 @@ void steppersSetSpeedSteps(float leftSteps_ps, float rightSteps_ps)
     // Stop stepping on a zero command while keeping the motors energized.
     if (!shouldMove)
     {
-        //Serial.println("received zero speed command");
+        // Serial.println("received zero speed command");
 
         // do nothing if already standing still
-        if(!steppersAreEnabled()) {
-            //Serial.println("return");
+        if (!steppersAreEnabled())
+        {
+            // Serial.println("return");
             return;
         }
     }
@@ -134,19 +135,29 @@ void steppersSetSpeedSteps(float leftSteps_ps, float rightSteps_ps)
     {
         zeroSpeedSince_ms = millis();
         zeroSpeedPending = true;
-    } else if(shouldMove) 
+    }
+    else if (shouldMove)
     {
         zeroSpeedPending = false;
     }
 
     auto calcRC = [](float steps_ps) -> int
     {
-        return DUE_CLOCK_FREQ / 2 / steps_ps;
+        return roundf(DUE_CLOCK_FREQ / 2 / steps_ps);
     };
 
-    
+    auto calcStepsFromRc = [](int steps) -> float
+    {
+        return (float)DUE_CLOCK_FREQ / (float)2 / (float)steps;
+    };
+
     const int leftRC = leftMoving ? calcRC(leftSteps_ps) : 0x8FFFFFFF;
     const int rightRC = rightMoving ? calcRC(rightSteps_ps) : 0x8FFFFFFF;
+
+    char buffer[128];
+    snprintf(buffer, sizeof(buffer), "speed setpoint - rc - real: [%f  %d  %f; %f  %d  %f]",
+           leftSteps_ps, leftRC, calcStepsFromRc(leftRC), rightSteps_ps, rightRC, calcStepsFromRc(rightRC));
+    Serial.println(buffer);
 
     // if (leftMoving)
     {
@@ -173,20 +184,20 @@ void steppersSetSpeedSteps(float leftSteps_ps, float rightSteps_ps)
     steppersEnable();
 
     // enable timers
-    //if (leftMoving)
+    // if (leftMoving)
     {
-        //Serial.println("enabling left motor timer");
+        // Serial.println("enabling left motor timer");
         TC2->TC_CHANNEL[0].TC_CCR = TC_CCR_SWTRG | TC_CCR_CLKEN;
     }
-    //if (rightMoving)
+    // if (rightMoving)
     {
-        //Serial.println("enabling right motor timer");
+        // Serial.println("enabling right motor timer");
         TC2->TC_CHANNEL[1].TC_CCR = TC_CCR_SWTRG | TC_CCR_CLKEN;
     }
 
-    if(!shouldMove)
+    if (!shouldMove)
     {
-        //Serial.println("not enabling any motors");
+        // Serial.println("not enabling any motors");
     }
 }
 
@@ -195,10 +206,10 @@ void stepperCheckTimeout()
     if (steppersAreEnabled())
     {
         const auto millisElapsed = millis() -
-            (zeroSpeedPending ? zeroSpeedSince_ms : lastSteppersTime_ms);
+                                   (zeroSpeedPending ? zeroSpeedSince_ms : lastSteppersTime_ms);
         const auto timeout = zeroSpeedPending
-            ? MOTOR_ZERO_SHUTDOWN_DELAY
-            : STEPPERS_TIMEOUT_MS;
+                                 ? MOTOR_ZERO_SHUTDOWN_DELAY
+                                 : STEPPERS_TIMEOUT_MS;
 
         if (millisElapsed >= timeout)
         {

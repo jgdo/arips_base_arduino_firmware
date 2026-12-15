@@ -1,21 +1,22 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 
-#include <MPU9250.h>
+#include <host_clock.h>
 #include <stepper_motors.h>
 #include <battery.h>
 
-// MPU9250
+#ifdef ENABLE_IMU
+#include <MPU9250.h>
 MPU9250 mpu;
+static bool imuReady = false;
+#endif
 
 // Constants
-static constexpr auto WHEEL_DIST = 0.317F;
-static constexpr auto MAX_WHEEL_SPEED = 1.5F;
+static constexpr auto WHEEL_DIST = drive::wheelSpacing;
 static constexpr size_t SERIAL_BUF_SIZE = 1000;
 static const char* const ODOM_CHILD_FRAME_ID = "arips_wheel_center";
 
-// Time synchronization: offset added to millis() to match host clock
-static uint64_t millisOffset = 0;
+static HostClock hostClock;
 static bool publishTfOdomEnabled = false;
 
 // Serial input buffer
@@ -23,18 +24,19 @@ static char inputBuf[SERIAL_BUF_SIZE];
 static size_t inputLen = 0;
 
 // Return synchronized time in milliseconds
-static uint64_t syncedMillis() { return (uint64_t)millis() + millisOffset; }
+static uint64_t syncedMillis() { return hostClock.now(millis()); }
 
 // ---------------------------------------------------------------------------
 // Helpers for publishing (sending JSON lines over SerialUSB)
 // ---------------------------------------------------------------------------
 
+#ifdef ENABLE_IMU
 static void publishImu(const char* frameId, uint32_t sec, uint32_t nsec,
                        double qx, double qy, double qz, double qw,
                        double gx, double gy, double gz,
                        double ax, double ay, double az)
 {
-  StaticJsonDocument<768> doc;
+  StaticJsonDocument<1024> doc;
 
   JsonObject header = doc.createNestedObject("header");
   JsonObject stamp = header.createNestedObject("stamp");
@@ -75,6 +77,8 @@ static void publishImu(const char* frameId, uint32_t sec, uint32_t nsec,
   SerialUSB.println();
 }
 
+#endif
+
 static void publishBatteryState(uint32_t sec, uint32_t nsec,
                                 float voltage, bool present)
 {
@@ -104,7 +108,8 @@ static void publishBatteryState(uint32_t sec, uint32_t nsec,
 static void publishOdometry(uint32_t sec, uint32_t nsec,
                             double posX, double posY, double yaw,
                             double speed, double rotSpeed,
-                            const double poseCovariance[36])
+                            const double poseCovariance[36],
+                            const double twistCovariance[36])
 {
   StaticJsonDocument<2048> doc;
 
@@ -145,7 +150,7 @@ static void publishOdometry(uint32_t sec, uint32_t nsec,
   ang["z"] = rotSpeed;
 
   JsonArray tc = twist.createNestedArray("covariance");
-  for (int i = 0; i < 36; i++) tc.add(poseCovariance[i]);
+  for (int i = 0; i < 36; i++) tc.add(twistCovariance[i]);
 
   SerialUSB.print("pub wheel_odom nav_msgs/msg/Odometry ");
   serializeJson(doc, SerialUSB);
@@ -195,34 +200,21 @@ static void handleCmdVel(JsonObjectConst json)
   const auto stamp = json["header"]["stamp"];
   const int32_t stampSec = stamp["sec"] | -1;
   const uint32_t stampNsec = stamp["nanosec"] | 1000000000u;
-  const uint64_t nowNsec = syncedMillis() * 1000000ULL;
-  const uint64_t stampNsecTotal = stampSec < 0 || stampNsec >= 1000000000u
-    ? 0
-    : (uint64_t)stampSec * 1000000000ULL + stampNsec;
-  const bool stale = stampSec < 0 || stampNsec >= 1000000000u ||
-    (nowNsec > stampNsecTotal && nowNsec - stampNsecTotal > 1000000000ULL);
-
   const auto twist = json["twist"];
-  float linX = stale ? 0.0f : (twist["linear"]["x"] | 0.0f);
-  float angZ = stale ? 0.0f : (twist["angular"]["z"] | 0.0f);
-
-  float left = linX - angZ * WHEEL_DIST * 0.5f;
-  float right = linX + angZ * WHEEL_DIST * 0.5f;
-
-  const auto m = abs(max(left, right));
-  if (m > MAX_WHEEL_SPEED)
+  drive::Wheels target;
+  if (!hostClock.fresh(millis(), stampSec, stampNsec) ||
+      !drive::wheelTargets(twist["linear"]["x"] | 0.0f, twist["angular"]["z"] | 0.0f, target))
   {
-    left *= MAX_WHEEL_SPEED / m;
-    right *= MAX_WHEEL_SPEED / m;
+    steppersStop();
+    return;
   }
-
-  steppersSetSpeed(left, right);
+  steppersCommand(target);
 }
 
 static void handleBatteryEnable(JsonObjectConst json)
 {
   uint32_t secs = json["data"] | 0u;
-  batterySetWithTimeoutMs(secs * 1000);
+  steppersSetPower(secs <= UINT32_MAX / 1000 ? secs * 1000 : 0);
 }
 
 static void handleEnablePublishTf(JsonObjectConst json)
@@ -230,8 +222,10 @@ static void handleEnablePublishTf(JsonObjectConst json)
   publishTfOdomEnabled = json["data"] | false;
 }
 
+#ifdef ENABLE_IMU
 static void handleCalibrateAccelGyro()
 {
+  if (!imuReady || batteryGetState()) return;
   constexpr auto numTries = 2;
 
   float accBias[3] = {0, 0, 0};
@@ -239,6 +233,7 @@ static void handleCalibrateAccelGyro()
 
   for (int t = 0; t < numTries; t++)
   {
+    watchdogReset();
     mpu.setAccBias(0, 0, 0);
     mpu.setGyroBias(0, 0, 0);
 
@@ -265,6 +260,7 @@ static void handleCalibrateAccelGyro()
            gyroBias[0], gyroBias[1], gyroBias[2]);
   Serial.println(stringbuf);
 }
+#endif
 
 // Odometry state (file-level so it can be reset externally)
 static double odomPosX = 0;
@@ -272,12 +268,18 @@ static double odomPosY = 0;
 static double odomYaw = 0;
 static double odomOldStepsLeft = 0;
 static double odomOldStepsRight = 0;
+static uint32_t previousSampleUs = 0;
+static double odomTravel = 0;
+static double previousSpeed = 0, previousTurnRate = 0;
 
 static void handleResetOdometry()
 {
   odomPosX = 0;
   odomPosY = 0;
   odomYaw = 0;
+  previousSampleUs = micros();
+  steppersGetDist(odomOldStepsLeft, odomOldStepsRight);
+  odomTravel = previousSpeed = previousTurnRate = 0;
   Serial.println("Odometry reset");
 }
 
@@ -295,7 +297,9 @@ static void processLine(const char* line)
       "{\"cmd_vel\": \"geometry_msgs/msg/TwistStamped\"}, "
       "{\"base_battery_enable_for_sec\": \"std_msgs/msg/UInt32\"}, "
       "{\"enable_publish_tf\": \"std_msgs/msg/Bool\"}, "
+#ifdef ENABLE_IMU
       "{\"imu/calibrate_accel_gyro\": \"std_msgs/msg/Empty\"}, "
+#endif
       "{\"base_reset_odometry\": \"std_msgs/msg/Empty\"}"
       "]");
     return;
@@ -305,13 +309,9 @@ static void processLine(const char* line)
   if (strncmp(line, "timestamp ", 10) == 0)
   {
     uint32_t sec = 0, nsec = 0;
-    if (sscanf(line + 10, "%lu %lu", &sec, &nsec) >= 1)
-    {
-      uint64_t hostMs = (uint64_t)sec * 1000ULL + (uint64_t)nsec / 1000000ULL;
-      millisOffset = hostMs - (uint64_t)millis();
-      Serial.print("Time synced, offset: ");
-      Serial.println((long)millisOffset);
-    }
+    if (sscanf(line + 10, "%lu %lu", &sec, &nsec) < 1 ||
+        !hostClock.sync(millis(), sec, nsec))
+      steppersStop();
     return;
   }
 
@@ -342,6 +342,7 @@ static void processLine(const char* line)
     DeserializationError err = deserializeJson(doc, jsonStr);
     if (err)
     {
+      steppersStop();
       Serial.print("cmd_vel JSON parse error: ");
       Serial.println(err.c_str());
       return;
@@ -372,11 +373,13 @@ static void processLine(const char* line)
     }
     handleEnablePublishTf(doc.as<JsonObjectConst>());
   }
+#ifdef ENABLE_IMU
   else if (strcmp(topic, "imu/calibrate_accel_gyro") == 0)
   {
     // Empty message, no JSON payload needed
     handleCalibrateAccelGyro();
   }
+#endif
   else if (strcmp(topic, "base_reset_odometry") == 0)
   {
     // Empty message, no JSON payload needed
@@ -395,11 +398,14 @@ static void processLine(const char* line)
 
 static void readSerial()
 {
-  while (SerialUSB.available())
+  static bool discarding = false;
+  size_t budget = SERIAL_BUF_SIZE;
+  while (budget-- && SerialUSB.available())
   {
     char c = SerialUSB.read();
     if (c == '\n' || c == '\r')
     {
+      discarding = false;
       if (inputLen > 0)
       {
         inputBuf[inputLen] = '\0';
@@ -407,7 +413,7 @@ static void readSerial()
         inputLen = 0;
       }
     }
-    else
+    else if (!discarding)
     {
       if (inputLen < SERIAL_BUF_SIZE - 1)
       {
@@ -415,7 +421,7 @@ static void readSerial()
       }
       else
       {
-        // Line too long, discard
+        discarding = true;
         Serial.println("Input line too long, discarding");
         inputLen = 0;
       }
@@ -427,12 +433,13 @@ static void readSerial()
 // Periodic update functions
 // ---------------------------------------------------------------------------
 
+#ifdef ENABLE_IMU
 static void update_imu()
 {
-  if (mpu.update())
+  if (imuReady && mpu.update())
   {
     static uint32_t prev_ms = millis();
-    if (millis() > prev_ms + 25)
+    if (millis() - prev_ms >= 25)
     {
       uint64_t now = syncedMillis();
       publishImu("imu",
@@ -454,10 +461,12 @@ static void update_imu()
   }
 }
 
+#endif
+
 static void update_battery_voltage()
 {
   static uint32_t prev_ms = millis();
-  if (millis() > prev_ms + 1000)
+  if (millis() - prev_ms >= 1000)
   {
     uint64_t now = syncedMillis();
     publishBatteryState(
@@ -472,13 +481,15 @@ static void update_battery_voltage()
 
 static void update_odometry()
 {
-
-  static uint32_t prev_ms = millis();
-  const auto dMillis = millis() - prev_ms;
-  if (dMillis > 40)
+  const uint32_t sampleUs = micros();
+  const uint32_t elapsedUs = sampleUs - previousSampleUs;
+  if (elapsedUs >= 41000u)
   {
+    // Steps continue during USB publishing. Time both endpoints at the snapshots.
+    previousSampleUs = sampleUs;
     double left, right;
     steppersGetDist(left, right);
+    const uint64_t now = syncedMillis();
     const auto dL = left - odomOldStepsLeft;
     const auto dR = right - odomOldStepsRight;
     odomOldStepsLeft = left;
@@ -495,25 +506,32 @@ static void update_odometry()
     else if (odomYaw < -PI)
       odomYaw += 2 * PI;
 
-    const auto dt = dMillis * 0.001;
+    const auto dt = elapsedUs * 1e-6;
     const auto speed = dDist / dt;
     const auto rotSpeed = dYaw / dt;
 
-    double covariance[36] = {0};
-    covariance[0] = 0.03;
-    covariance[7] = 0.03;
-    covariance[14] = 1;
-    covariance[21] = 1;
-    covariance[28] = 1;
-    covariance[35] = 0.03;
+    // Open-loop estimates, not measured slip. Tune these noise assumptions
+    // against ground truth: pose drift grows with total wheel travel, while
+    // twist uncertainty includes changes within the sampling interval.
+    odomTravel += (fabs(dL) + fabs(dR)) * 0.5;
+    double poseCov[36] = {}, twistCov[36] = {};
+    poseCov[0] = poseCov[7] = 0.03 + 0.0025 * odomTravel;
+    poseCov[35] = 0.03 + 0.01 * odomTravel;
+    const auto square = [](double x) { return x * x; };
+    twistCov[0] = 0.03 + square(0.05 * speed) + square(speed - previousSpeed) / 12;
+    twistCov[35] = 0.03 + square(0.05 * rotSpeed) + square(rotSpeed - previousTurnRate) / 12;
+    twistCov[7] = 0.03;
+    previousSpeed = speed;
+    previousTurnRate = rotSpeed;
+    poseCov[14] = poseCov[21] = poseCov[28] = 1;
+    twistCov[14] = twistCov[21] = twistCov[28] = 1;
 
-    uint64_t now = syncedMillis();
     publishOdometry(
       (uint32_t)(now / 1000),
       (uint32_t)((now % 1000) * 1000000),
       odomPosX, odomPosY, odomYaw,
       speed, rotSpeed,
-      covariance);
+      poseCov, twistCov);
 
     if (publishTfOdomEnabled)
     {
@@ -522,14 +540,22 @@ static void update_odometry()
         (uint32_t)((now % 1000) * 1000000),
         odomPosX, odomPosY, odomYaw);
     }
-
-    prev_ms = millis();
   }
 }
 
 // ---------------------------------------------------------------------------
 // Arduino setup & loop
 // ---------------------------------------------------------------------------
+
+// SAM3X WDT_MR is write-once. Override the core's early disable hook.
+void watchdogSetup()
+{
+#ifdef ENABLE_IMU
+  watchdogEnable(3000); // A single powered-off calibration pass takes ~2 s.
+#else
+  watchdogEnable(1000);
+#endif
+}
 
 void setup()
 {
@@ -544,26 +570,19 @@ void setup()
   analogReadResolution(12);
 
 
-  Wire.begin();
-
   pinMode(LED_BUILTIN, OUTPUT);
-
-//   if (!mpu.setup(0x68))
-//   {
-//     Serial.println("MPU connection failed. Please check your connection with `connection_check` example.");
-//   }
-
-//   mpu.setAccBias(-40, 266, 95);
-//   mpu.setGyroBias(154, 138, 13.5);
-//   mpu.setMagBias(161.59, 82.50, 47.44);
-//   mpu.setMagScale(0.80, 0.79, 2.08);
+#ifdef ENABLE_IMU
+  Wire.begin();
+  imuReady = mpu.setup(0x68);
+  if (!imuReady) Serial.println("MPU9250 unavailable");
+#endif
 
   Serial.println("Setup complete!");
   digitalWrite(LED_BUILTIN, HIGH);
   delay(500);
   digitalWrite(LED_BUILTIN, LOW);
 
-  watchdogEnable(1000);
+  previousSampleUs = micros();
 }
 
 void loop()
@@ -572,9 +591,9 @@ void loop()
 
   readSerial();
 
-  batteryCheckTimeout();
-  stepperCheckTimeout();
-  // update_imu();
+#ifdef ENABLE_IMU
+  update_imu();
+#endif
   update_battery_voltage();
   update_odometry();
 

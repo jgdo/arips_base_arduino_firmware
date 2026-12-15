@@ -7,9 +7,6 @@ static constexpr auto PIN_BATTERY_VOLTAGE = A0;
 
 static constexpr auto NUM_BATTERY_SAMPLES = 8;
 
-static uint32_t batteryTimeout_ms = 0;
-static uint32_t lastBatteryTime_ms = 0;
-
 void batteryInit()
 {
     pinMode(PIN_BATTERY_SW, OUTPUT);
@@ -19,29 +16,11 @@ void batteryInit()
 void batterySet(bool on)
 {
     digitalWrite(PIN_BATTERY_SW, on);
-    lastBatteryTime_ms = millis();
-}
-
-void batterySetWithTimeoutMs(uint32_t ms) {
-    batteryTimeout_ms = ms;
-    batterySet(ms > 0);
 }
 
 bool batteryGetState()
 {
     return digitalRead(PIN_BATTERY_SW);
-}
-
-void batteryCheckTimeout()
-{
-    if(batteryGetState()) {
-        const auto millisElapsed = millis() - lastBatteryTime_ms;
-
-        if (millisElapsed >= batteryTimeout_ms)
-        {
-            batterySet(0);
-        }
-    }
 }
 
 float batteryReadVoltage()

@@ -1,17 +1,10 @@
 #pragma once
 
-#include <stdint.h>
-
-// #include <utility>
-
-extern uint32_t MOTOR_ZERO_SHUTDOWN_DELAY; // milliseconds
+#include <drive_control.h>
 
 void steppersInit();
-void steppersEnable();
-void steppersDisable();
-bool steppersAreEnabled();
-void steppersSetSpeed(float left_mps, float right_mps);
-void steppersSetSpeedSteps(float leftSteps_ps, float rightSteps_ps);
-void stepperCheckTimeout();
+void steppersSetPower(uint32_t durationMs);
+void steppersCommand(drive::Wheels target);
+void steppersStop();
 
 void steppersGetDist(double& left, double& right);

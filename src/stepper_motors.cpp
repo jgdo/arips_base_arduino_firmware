@@ -12,7 +12,7 @@ static constexpr auto PIN_M1_DIR = 2;
 
 static constexpr auto GEAR_RATIO = 59.0F / 13.0F;
 static constexpr auto STEPS_PER_ROUND = 3200;
-static constexpr auto WHEEL_DIAM = 0.108F;
+static constexpr auto WHEEL_DIAM = 0.10715F;
 
 static constexpr double METRES_PER_STEP = WHEEL_DIAM * PI / (GEAR_RATIO * STEPS_PER_ROUND);
 static volatile int64_t odomStepsLeft = 0, odomStepsRight = 0;

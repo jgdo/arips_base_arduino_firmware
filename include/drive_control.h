@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 namespace drive {
-constexpr float wheelSpacing = 0.317f;
+constexpr float wheelSpacing = 0.324f;
 constexpr float maxSpeed = 1.5f;
 constexpr uint32_t commandTimeoutMs = 500;
 constexpr uint32_t holdMs = 1000;

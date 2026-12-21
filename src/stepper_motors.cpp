@@ -10,11 +10,12 @@ static constexpr auto PIN_M0_DIR = 6;
 static constexpr auto PIN_M1_ENABLE = 4;
 static constexpr auto PIN_M1_DIR = 2;
 
-static constexpr auto GEAR_RATIO = 59.0F / 13.0F;
-static constexpr auto STEPS_PER_ROUND = 3200;
-static constexpr auto WHEEL_DIAM = 0.10715F;
-
-static constexpr double METRES_PER_STEP = WHEEL_DIAM * PI / (GEAR_RATIO * STEPS_PER_ROUND);
+static constexpr double METRES_PER_STEP = drive::stepMetres;
+static drive::Trajectory trajectory;
+// Preserve the order of wheel motion between USB odometry publications.
+static drive::Steps samples[256];
+static volatile uint8_t head, tail;
+static uint8_t snapshotEnd;
 static volatile int64_t odomStepsLeft = 0, odomStepsRight = 0;
 static volatile int32_t stepSign[2] = {};
 static bool retryPeriod[2] = {};
@@ -94,9 +95,24 @@ void steppersInit()
     tick.TC_CCR = TC_CCR_SWTRG | TC_CCR_CLKEN;
 }
 
+static drive::Steps snapshot()
+{
+    __disable_irq();
+    const drive::Steps s = {odomStepsLeft, odomStepsRight};
+    __enable_irq();
+    return s;
+}
+
+void steppersSegment(drive::Segment command)
+{
+    ControlLock lock;
+    if (control.powerMs) trajectory.submit(command, snapshot(), control.speed);
+}
+
 void steppersSetPower(uint32_t durationMs)
 {
     ControlLock lock;
+    if (!durationMs || !control.powerMs) trajectory.clear();
     control.power(durationMs);
     if (!durationMs) stopOutputs();
     batterySet(durationMs != 0);
@@ -105,6 +121,7 @@ void steppersSetPower(uint32_t durationMs)
 void steppersStop()
 {
     ControlLock lock;
+    trajectory.clear();
     control.stop();
     stopOutputs();
 }
@@ -112,6 +129,7 @@ void steppersStop()
 void steppersCommand(drive::Wheels target)
 {
     ControlLock lock;
+    trajectory.clear();
     control.command(target);
 }
 
@@ -153,9 +171,17 @@ void TC8_Handler()
     TC2->TC_CHANNEL[2].TC_SR;
     if (!control.powerMs) return;
     const auto previous = control.speed;
+    const auto steps = snapshot();
+    if (uint8_t(head + 1) != tail) {
+        samples[head] = steps;
+        __DMB();
+        ++head;
+    }
+    trajectory.tick(control, steps);
     control.tick();
     if (!control.powerMs) {
         stopOutputs();
+        trajectory.clear();
         batterySet(false);
         return;
     }
@@ -165,16 +191,31 @@ void TC8_Handler()
     if (enabled && !control.holdRemaining) setEnabled(false);
 }
 
+drive::Progress steppersSample(double &left, double &right)
+{
+    ControlLock lock;
+    snapshotEnd = head;
+    const auto s = snapshot();
+    left = s.left * METRES_PER_STEP;
+    right = s.right * METRES_PER_STEP;
+    return trajectory.progress(s);
+}
+
+bool steppersNextSample(double &left, double &right)
+{
+    if (tail == snapshotEnd) return false;
+    const auto s = samples[tail];
+    __DMB();
+    ++tail;
+    left = s.left * METRES_PER_STEP;
+    right = s.right * METRES_PER_STEP;
+    return true;
+}
+
 void steppersGetDist(double &left, double &right)
 {
-    // One short atomic snapshot; never mask step IRQs across a control tick.
-    __disable_irq();
-    const auto leftSteps = odomStepsLeft;
-    const auto rightSteps = odomStepsRight;
-    __enable_irq();
-
-    left = leftSteps * METRES_PER_STEP;
-    right = rightSteps * METRES_PER_STEP;
+    steppersSample(left, right);
+    tail = snapshotEnd;
 }
 
 void TC6_Handler()

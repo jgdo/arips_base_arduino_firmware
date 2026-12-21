@@ -294,6 +294,7 @@ static void processLine(const char* line)
   if (strcmp(line, "list_subs") == 0)
   {
     SerialUSB.println("subscriptions ["
+      "{\"gseg\": \"arips_base_msgs/msg/GeoSegment\"}, "
       "{\"cmd_vel\": \"geometry_msgs/msg/TwistStamped\"}, "
       "{\"base_battery_enable_for_sec\": \"std_msgs/msg/UInt32\"}, "
       "{\"enable_publish_tf\": \"std_msgs/msg/Bool\"}, "
@@ -336,7 +337,20 @@ static void processLine(const char* line)
 
   const char* jsonStr = p2 + 1;
 
-  if (strcmp(topic, "cmd_vel") == 0)
+  if (strcmp(topic, "gseg") == 0)
+  {
+    StaticJsonDocument<512> doc;
+    if (deserializeJson(doc, jsonStr)) return;
+    const auto duration = doc["duration"];
+    const uint32_t sec = duration["sec"] | UINT32_MAX;
+    const uint32_t ns = duration["nanosec"] | UINT32_MAX;
+    if (sec > 1 || ns >= 1000000000u || (sec && ns)) return;
+    if (!doc["linear"].is<float>() || !doc["rot"].is<float>()) return;
+    steppersSegment({doc["linear"].as<float>(), doc["rot"].as<float>(),
+                     sec * 1000000000u + ns, doc["id"] | -1,
+                     doc["after_id"] | -1, doc["after_completion_fraction"] | 1.f});
+  }
+  else if (strcmp(topic, "cmd_vel") == 0)
   {
     StaticJsonDocument<512> doc;
     DeserializationError err = deserializeJson(doc, jsonStr);
@@ -479,6 +493,40 @@ static void update_battery_voltage()
   }
 }
 
+static void publishProgress(uint64_t now, drive::Progress progress)
+{
+  StaticJsonDocument<384> doc;
+  auto header = doc.createNestedObject("header");
+  header["frame_id"] = ODOM_CHILD_FRAME_ID;
+  auto stamp = header.createNestedObject("stamp");
+  stamp["sec"] = uint32_t(now / 1000);
+  stamp["nanosec"] = uint32_t(now % 1000) * 1000000u;
+  doc["id"] = progress.id;
+  doc["progress_fraction"] = progress.fraction;
+  auto duration = doc.createNestedObject("remaining_duration");
+  duration["sec"] = progress.remainingNs / 1000000000u;
+  duration["nanosec"] = progress.remainingNs % 1000000000u;
+  SerialUSB.print("pub gseg_progress arips_base_msgs/msg/GeoSegmentProgress ");
+  serializeJson(doc, SerialUSB);
+  SerialUSB.println();
+}
+
+static void integrate(double left, double right)
+{
+  const double dl = left - odomOldStepsLeft, dr = right - odomOldStepsRight;
+  if (!dl && !dr) return;
+  odomOldStepsLeft = left;
+  odomOldStepsRight = right;
+  const double half = (dr - dl) / (2 * WHEEL_DIST);
+  const double chord = (dl + dr) * .5 * (half ? sin(half) / half : 1);
+  odomPosX += chord * cos(odomYaw + half);
+  odomPosY += chord * sin(odomYaw + half);
+  odomYaw += 2 * half;
+  if (odomYaw > PI) odomYaw -= 2 * PI;
+  if (odomYaw < -PI) odomYaw += 2 * PI;
+  odomTravel += (fabs(dl) + fabs(dr)) * .5;
+}
+
 static void update_odometry()
 {
   const uint32_t sampleUs = micros();
@@ -488,24 +536,17 @@ static void update_odometry()
     // Steps continue during USB publishing. Time both endpoints at the snapshots.
     previousSampleUs = sampleUs;
     double left, right;
-    steppersGetDist(left, right);
+    const auto progress = steppersSample(left, right);
     const uint64_t now = syncedMillis();
     const auto dL = left - odomOldStepsLeft;
     const auto dR = right - odomOldStepsRight;
-    odomOldStepsLeft = left;
-    odomOldStepsRight = right;
+    double sampleLeft, sampleRight;
+    while (steppersNextSample(sampleLeft, sampleRight))
+      integrate(sampleLeft, sampleRight);
+    integrate(left, right);
 
     const auto dDist = (dL + dR) / 2.0;
     const auto dYaw = (dR - dL) / WHEEL_DIST;
-
-    odomPosX += dDist * cos(odomYaw + dYaw / 2.0);
-    odomPosY += dDist * sin(odomYaw + dYaw / 2.0);
-    odomYaw += dYaw;
-    if (odomYaw > PI)
-      odomYaw -= 2 * PI;
-    else if (odomYaw < -PI)
-      odomYaw += 2 * PI;
-
     const auto dt = elapsedUs * 1e-6;
     const auto speed = dDist / dt;
     const auto rotSpeed = dYaw / dt;
@@ -513,7 +554,7 @@ static void update_odometry()
     // Open-loop estimates, not measured slip. Tune these noise assumptions
     // against ground truth: pose drift grows with total wheel travel, while
     // twist uncertainty includes changes within the sampling interval.
-    odomTravel += (fabs(dL) + fabs(dR)) * 0.5;
+
     double poseCov[36] = {}, twistCov[36] = {};
     poseCov[0] = poseCov[7] = 0.03 + 0.0025 * odomTravel;
     poseCov[35] = 0.03 + 0.01 * odomTravel;
@@ -533,6 +574,7 @@ static void update_odometry()
       speed, rotSpeed,
       poseCov, twistCov);
 
+    publishProgress(now, progress);
     if (publishTfOdomEnabled)
     {
       publishTfOdom(
